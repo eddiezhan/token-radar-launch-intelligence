@@ -14,6 +14,7 @@ import {
 const fixturePath = new URL('./fixtures/snapshot.json', import.meta.url);
 const snapshot = parseSnapshot(readFileSync(fixturePath, 'utf8'));
 const board = buildBoard(snapshot);
+const dashboardScript = readFileSync(new URL('../dashboard/app.js', import.meta.url), 'utf8');
 
 test('watchlist is covered exactly from the snapshot', () => {
   const slugs = new Set(board.map((row) => row.slug));
@@ -78,6 +79,14 @@ test('ranking is purely value-driven and does not special-case protocol names', 
   assert.deepEqual(
     board.map((row) => [row.slug, row.implied_value_usd, row.signal_score]),
     renamedBoard.map((row) => [row.slug, row.implied_value_usd, row.signal_score]),
+  );
+});
+
+test('dashboard growth formula keeps seven-day percentages on the same scale as the model', () => {
+  assert.match(
+    dashboardScript,
+    /clamp\(7d, .*\) \/ 100 × /,
+    'the method panel must divide percentage growth by 100 before applying its weight',
   );
 });
 

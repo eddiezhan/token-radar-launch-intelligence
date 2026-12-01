@@ -586,7 +586,7 @@
         el('p', null, 'The model estimates a launch-time valuation pool, not the probability that a token will launch. No protocol name is special-cased.'),
         el('div', { class: 'formula' },
           el('b', null, 'implied'), ' = round( TVL × category × ',
-          '(1 + clamp(7d, ' + model.growth_floor + ', ' + model.growth_cap + ') × ' + model.growth_weight + ') × ',
+          '(1 + clamp(7d, ' + model.growth_floor + ', ' + model.growth_cap + ') / 100 × ' + model.growth_weight + ') × ',
           '(' + model.maturity_floor + ' + min(age, ' + model.maturity_days + ') / ' + model.maturity_days + ' × ' + model.maturity_range + ') × ',
           '(1 + min(chains - 1, 10) × ' + model.chain_breadth_weight + ') )'
         ),
