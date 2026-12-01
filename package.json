@@ -1,0 +1,16 @@
+{
+  "name": "token-radar-01",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A deterministic pre-token launch radar for make.fun's token-radar-01 competition",
+  "license": "MIT",
+  "scripts": {
+    "start": "node main.ts --input tests/fixtures/snapshot.json",
+    "test": "node --test tests/model.test.ts",
+    "render": "node main.ts --input tests/fixtures/snapshot.json --output out"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}
