@@ -5,6 +5,7 @@ import {
   boardIssue,
   buildBoard,
   buildRadar,
+  categoryComps,
   dataScript,
   MODEL,
   parseSnapshot,
@@ -124,4 +125,40 @@ test('output data is deterministic', () => {
   assert.equal(dataScript(first.radar), dataScript(second.radar));
   assert.equal(first.radar.watchlist_size, 40);
   assert.equal(first.radar.board_size, 160);
+});
+
+test('category multiples are anchored to live peer comps from the snapshot', () => {
+  const comps = categoryComps(snapshot);
+  assert.ok(comps.global > 0 && comps.global < 2);
+  for (const row of board) {
+    assert.ok(row.model.comp_multiple >= MODEL.comp_floor);
+    assert.ok(row.model.comp_multiple <= MODEL.comp_cap);
+    assert.ok(row.model.category_multiple >= MODEL.comp_floor);
+    assert.ok(row.model.category_multiple <= MODEL.comp_cap);
+    assert.equal(row.peers.length, Math.min(4, row.model.comp_peers));
+    for (const peer of row.peers) assert.ok(peer.ratio > 0 && peer.mcap_usd > 0);
+  }
+  const withPeers = board.filter((row) => row.model.comp_peers > 0);
+  assert.ok(withPeers.length > 0, 'rows in categories with live peers carry comps');
+});
+
+test('every row carries confidence, an ordered value band and a rationale', () => {
+  for (const row of board) {
+    assert.ok(row.confidence >= 5 && row.confidence <= 97);
+    assert.ok(row.value_low_usd < row.implied_value_usd);
+    assert.ok(row.value_high_usd > row.implied_value_usd);
+    assert.ok(row.rationale.length > 60 && row.rationale.includes('implied launch pool'));
+    assert.ok(row.farm_plan.capital_usd > 0 && row.farm_plan.hold_days >= 30);
+    assert.equal(row.farm_steps.length, 7);
+    assert.match(row.farm_steps[0]!, /^\[Verify\]/);
+    assert.match(row.farm_steps[5]!, /^\[At launch\]/);
+  }
+});
+
+test('radar summary aggregates match the board', () => {
+  const { radar } = buildRadar(snapshot);
+  assert.equal(radar.total_implied_usd, board.reduce((sum, row) => sum + row.implied_value_usd, 0));
+  assert.equal(radar.category_summary.reduce((sum, c) => sum + c.count, 0), board.length);
+  assert.ok(radar.chain_summary.length > 0 && radar.chain_summary.length <= 12);
+  assert.ok(radar.global_comp_multiple > 0);
 });

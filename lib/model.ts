@@ -1,8 +1,11 @@
 // token-radar-01：一份冻结 snapshot 进去，一份可复核的发射雷达出来。
 //
-// 这个模型只使用 snapshot 自带的 TVL、7 日变化、首次收录日期、链数量和类别。
-// 没有协议名白名单，也没有手工指定某个项目“更值得发币”。watchlist 全部保留；
-// watchlist 之外再选 120 个没有代币记录的协议，让读者能看到地板线以下的早期项目。
+// 这个模型只使用 snapshot 自带的数据：TVL、7 日变化、首次收录日期、链数量、
+// 类别，以及已经发币的同类协议的市值/TVL 中位数（comps）。类别倍数不再是
+// 纯手工常数，而是先验表与同类已上市协议真实倍数的几何混合，样本越少越向
+// 全局中位数收缩。没有协议名白名单。watchlist 全部保留；watchlist 之外再选
+// 120 个没有代币记录的协议，让读者能看到地板线以下的早期项目。每行还带
+// 置信度、估值区间、一句可复核的排名理由和结构化 farm 计划。
 
 export interface SnapshotProtocol {
   slug: string;
@@ -36,11 +39,15 @@ export interface LaunchModel {
   maturity_days: number;
   unknown_age_days: number;
   chain_breadth_weight: number;
+  comp_weight: number;
+  comp_shrink_k: number;
+  comp_floor: number;
+  comp_cap: number;
   category_multiple: Record<string, number>;
 }
 
 export const MODEL: LaunchModel = {
-  version: 'launch-lens-2',
+  version: 'launch-lens-3',
   early_rows: 120,
   growth_weight: 0.32,
   growth_floor: -40,
@@ -50,6 +57,10 @@ export const MODEL: LaunchModel = {
   maturity_days: 1095,
   unknown_age_days: 365,
   chain_breadth_weight: 0.012,
+  comp_weight: 0.65,
+  comp_shrink_k: 4,
+  comp_floor: 0.05,
+  comp_cap: 1.8,
   category_multiple: {
     'Chain': 1.65,
     'Payments': 1.18,
@@ -75,9 +86,28 @@ export const MODEL: LaunchModel = {
   },
 };
 
+export interface PeerComp {
+  name: string;
+  mcap_usd: number;
+  tvl_usd: number;
+  ratio: number;
+}
+
+export interface FarmPlan {
+  capital_usd: number;
+  fee_budget_usd: number;
+  hold_days: number;
+  weekly_minutes: number;
+  cadence: string;
+  exit_trigger: string;
+}
+
 export interface ScoreBreakdown {
   tvl_usd: number;
   category_multiple: number;
+  prior_multiple: number;
+  comp_multiple: number;
+  comp_peers: number;
   growth_pct: number;
   growth_multiplier: number;
   age_days: number | null;
@@ -104,7 +134,14 @@ export interface BoardRow {
   signal_score: number;
   conviction: 'Prime' | 'Strong' | 'Watch' | 'Early';
   implied_value_usd: number;
+  value_low_usd: number;
+  value_high_usd: number;
+  confidence: number;
+  confidence_label: 'High' | 'Medium' | 'Low';
+  rationale: string;
+  peers: PeerComp[];
   model: ScoreBreakdown;
+  farm_plan: FarmPlan;
   farm_steps: string[];
 }
 
@@ -132,6 +169,11 @@ export interface RadarData {
   live_size: number;
   top_implied_usd: number;
   median_implied_usd: number;
+  total_implied_usd: number;
+  prime_count: number;
+  global_comp_multiple: number;
+  category_summary: { category: string; count: number; total_implied_usd: number; median_signal: number }[];
+  chain_summary: { chain: string; count: number; total_implied_usd: number }[];
   rows: BoardRow[];
   live: LiveRow[];
 }
@@ -200,6 +242,64 @@ function categoryMultiple(protocol: SnapshotProtocol, model: LaunchModel): numbe
   return model.category_multiple[protocol.category ?? ''] ?? 0.84;
 }
 
+export interface CategoryComp {
+  multiple: number;
+  peers: number;
+  top_peers: PeerComp[];
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
+}
+
+/**
+ * 同类已上市协议的市值/TVL 中位数。只用 snapshot 内 mcap 与 TVL 都记录、
+ * TVL 不低于 500 万美元的协议；类别样本越少，越向全局中位数收缩。
+ */
+export function categoryComps(
+  snapshot: Snapshot,
+  model: LaunchModel = MODEL,
+): { byCategory: Map<string, CategoryComp>; global: number } {
+  const ratios = new Map<string, { ratio: number; peer: PeerComp }[]>();
+  const all: number[] = [];
+  for (const protocol of snapshot.protocols) {
+    if (protocol.mcap_usd === null || protocol.mcap_usd <= 0) continue;
+    if (protocol.tvl_usd < 5_000_000 || protocol.category === 'CEX') continue;
+    const ratio = protocol.mcap_usd / protocol.tvl_usd;
+    if (!Number.isFinite(ratio) || ratio <= 0) continue;
+    const key = protocol.category ?? '';
+    const list = ratios.get(key) ?? [];
+    list.push({
+      ratio,
+      peer: { name: protocol.name, mcap_usd: protocol.mcap_usd, tvl_usd: protocol.tvl_usd, ratio: round4(ratio) },
+    });
+    ratios.set(key, list);
+    all.push(ratio);
+  }
+  const global = clamp(all.length > 0 ? median(all) : 0.84, model.comp_floor, model.comp_cap);
+  const byCategory = new Map<string, CategoryComp>();
+  for (const [key, list] of ratios) {
+    const weight = list.length / (list.length + model.comp_shrink_k);
+    const shrunk = Math.exp(weight * Math.log(median(list.map((item) => item.ratio))) + (1 - weight) * Math.log(global));
+    byCategory.set(key, {
+      multiple: round4(clamp(shrunk, model.comp_floor, model.comp_cap)),
+      peers: list.length,
+      top_peers: [...list]
+        .sort((a, b) => b.peer.mcap_usd - a.peer.mcap_usd)
+        .slice(0, 4)
+        .map((item) => item.peer),
+    });
+  }
+  return { byCategory, global: round4(global) };
+}
+
+function blendedMultiple(prior: number, comp: number, model: LaunchModel): number {
+  const blended = Math.exp(model.comp_weight * Math.log(comp) + (1 - model.comp_weight) * Math.log(prior));
+  return clamp(blended, model.comp_floor, model.comp_cap);
+}
+
 function growthPct(protocol: SnapshotProtocol, model: LaunchModel): number {
   return clamp(finite(protocol.change_7d, 0), model.growth_floor, model.growth_cap);
 }
@@ -223,9 +323,11 @@ function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: LaunchModel,
-): { implied: number; category: number; growth: number; maturity: number; chains: number; age: number | null; ageUsed: number; growthPct: number } {
+  comp: CategoryComp,
+): { implied: number; category: number; prior: number; growth: number; maturity: number; chains: number; age: number | null; ageUsed: number; growthPct: number } {
   const age = ageDays(asOf, protocol.listed_at);
-  const category = categoryMultiple(protocol, model);
+  const prior = categoryMultiple(protocol, model);
+  const category = blendedMultiple(prior, comp.multiple, model);
   const growth = growthMultiplier(protocol, model);
   const maturity = maturityMultiplier(age, model);
   const chains = chainMultiplier(protocol, model);
@@ -235,6 +337,7 @@ function impliedValue(
   return {
     implied,
     category,
+    prior,
     growth,
     maturity,
     chains,
@@ -244,8 +347,8 @@ function impliedValue(
   };
 }
 
-function candidatePrior(protocol: SnapshotProtocol, asOf: string, model: LaunchModel): number {
-  const score = impliedValue(protocol, asOf, model);
+function candidatePrior(protocol: SnapshotProtocol, asOf: string, model: LaunchModel, comp: CategoryComp): number {
+  const score = impliedValue(protocol, asOf, model, comp);
   const ageBonus = 1 + clamp(score.ageUsed, 0, model.maturity_days) / model.maturity_days;
   return score.implied * ageBonus;
 }
@@ -330,29 +433,90 @@ function boundedStep(text: string): string {
   return trimmed.length <= 600 ? trimmed : `${trimmed.slice(0, 596)}...`;
 }
 
-/** 每个项目六步，成本与时间写在步骤内；所有内容只由 snapshot 字段推导。 */
+/** 结构化 farm 计划摘要：资金、费用预算、持有期、节奏与退出触发。 */
+export function farmPlan(protocol: SnapshotProtocol, age: number | null): FarmPlan {
+  const capital = capitalFor(protocol);
+  return {
+    capital_usd: capital,
+    fee_budget_usd: capital >= 175 ? 10 : capital >= 100 ? 6 : 4,
+    hold_days: holdDaysFor(age),
+    weekly_minutes: 20,
+    cadence: 'one meaningful action every 7 to 10 days',
+    exit_trigger: 'TVL down more than 20% in a week, custody or chain change, or an official token announcement',
+  };
+}
+
+const usd = (value: number): string =>
+  value >= 1_000_000_000
+    ? `$${(value / 1_000_000_000).toFixed(2)}B`
+    : value >= 1_000_000
+      ? `$${(value / 1_000_000).toFixed(1)}M`
+      : `$${Math.round(value / 1_000)}k`;
+
+/** 置信度只看数据完整度：同类样本数、年龄是否已知、增长是否极端、TVL 规模。 */
+export function confidenceOf(
+  protocol: SnapshotProtocol,
+  score: ReturnType<typeof impliedValue>,
+  comp: CategoryComp,
+): number {
+  let points = 30;
+  points += Math.min(30, comp.peers * 5);
+  points += score.age === null ? 0 : 15;
+  points += protocol.change_7d === null ? 0 : Math.abs(protocol.change_7d) > 40 ? 3 : 10;
+  points += protocol.tvl_usd >= 100_000_000 ? 15 : protocol.tvl_usd >= 25_000_000 ? 10 : 5;
+  return clamp(Math.round(points), 5, 97);
+}
+
+/** 一句可复核的排名理由，全部数字来自 snapshot 与模型因子。 */
+export function rationaleOf(
+  protocol: SnapshotProtocol,
+  score: ReturnType<typeof impliedValue>,
+  comp: CategoryComp,
+  implied: number,
+): string {
+  const ageText =
+    score.age === null
+      ? 'no listing date on record'
+      : `${(score.age / 365.25).toFixed(1)} years recorded with no token`;
+  const growthText =
+    protocol.change_7d === null
+      ? '7-day TVL change unreported'
+      : `7-day TVL ${protocol.change_7d >= 0 ? '+' : ''}${protocol.change_7d.toFixed(1)}%`;
+  const compText =
+    comp.peers > 0
+      ? `${comp.peers} live ${protocol.category ?? 'peer'} comp${comp.peers === 1 ? '' : 's'} ${comp.peers === 1 ? 'trades' : 'trade'} at a shrunk median ${comp.multiple.toFixed(2)}x TVL`
+      : `no live ${protocol.category ?? 'category'} comps, so the global median ${comp.multiple.toFixed(2)}x applies`;
+  return `${usd(protocol.tvl_usd)} TVL, ${ageText}, ${growthText}; ${compText}. Blended ${score.category.toFixed(2)}x category multiple gives a ${usd(implied)} implied launch pool.`;
+}
+
+/** 每行七步：分阶段、带成本与时间、含退出与发币后动作；只由 snapshot 字段推导。 */
 export function farmSteps(protocol: SnapshotProtocol, age: number | null): string[] {
   const chain = primaryChain(protocol);
-  const capital = capitalFor(protocol);
-  const hold = holdDaysFor(age);
+  const plan = farmPlan(protocol, age);
+  const capital = plan.capital_usd;
+  const gas = plan.fee_budget_usd;
   const action = categoryAction(protocol, capital, chain);
-  const gas = capital >= 175 ? 10 : capital >= 100 ? 6 : 4;
   return [
     boundedStep(
-      `Open ${protocol.name}'s canonical app on ${chain}, confirm the category and that the snapshot records no token, then bookmark the official page. Cost: $0. Time: 10 minutes.`,
+      `[Verify] Open ${protocol.name}'s canonical app and docs on ${chain}; confirm the category, the official domain, and that no token is announced. Bookmark only official links. Cost: $0. Time: 10 minutes.`,
     ),
     boundedStep(
-      `Create a fresh wallet for this farm, keep the recovery phrase offline, and fund only $${capital} plus about $${gas} for fees. Cost: $${capital + gas}. Time: 15 minutes.`,
-    ),
-    boundedStep(`${action} Cost: about $${gas} of fees plus the $${capital} position. Time: 20 minutes.`),
-    boundedStep(
-      `Repeat one meaningful deposit, borrow, swap, vote or repayment every 7 to 10 days for at least ${hold} days, rotating activity instead of looping wash trades. Cost: $2 to $5 weekly. Time: 10 minutes weekly.`,
+      `[Set up] Create a fresh wallet for this farm, store the recovery phrase offline, and fund only $${capital} plus about $${gas} for fees. Never reuse a wallet that holds your savings. Cost: $${capital + gas}. Time: 15 minutes.`,
     ),
     boundedStep(
-      `Review TVL and the protocol's own status page each week; stop adding funds if TVL falls more than 20% or the app changes custody or chain. Cost: no transaction fee. Time: 10 minutes weekly.`,
+      `[Position] ${action} Keep the position small enough to exit in one transaction. Cost: about $${gas} of fees plus the $${capital} position. Time: 20 minutes.`,
     ),
     boundedStep(
-      `Keep wallet, date and transaction receipts in one log. Before any token claim, verify the announcement in official docs and never pay a wallet-draining claim fee. Cost: $0. Time: 5 minutes weekly.`,
+      `[Maintain] Repeat one meaningful deposit, borrow, swap, vote or repayment every 7 to 10 days for at least ${plan.hold_days} days. Vary amounts and timing; do not wash-trade in loops. Cost: $2 to $5 weekly. Time: 10 minutes weekly.`,
+    ),
+    boundedStep(
+      `[Review] Each week check TVL, the status page and governance or points announcements. Stop adding funds and prepare to exit if TVL falls more than 20% in a week or custody, chain or terms change. Cost: no transaction fee. Time: 10 minutes weekly.`,
+    ),
+    boundedStep(
+      `[At launch] If a token is announced, verify the claim only in official docs, check eligibility from your own log, and never pay a claim fee or sign an unlimited approval. Cost: $0 to verify. Time: 15 minutes.`,
+    ),
+    boundedStep(
+      `[Log] Keep wallet, dates, amounts and transaction hashes in one log from day one; it is your proof if a snapshot or points dispute happens. Cost: $0. Time: 5 minutes weekly.`,
     ),
   ];
 }
@@ -363,6 +527,13 @@ function sortBySlug(a: SnapshotProtocol, b: SnapshotProtocol): number {
 
 /** 所有行按同一模型打分，watchlist 全覆盖，watchlist 外补足早期候选。 */
 export function buildBoard(snapshot: Snapshot, model: LaunchModel = MODEL): BoardRow[] {
+  const comps = categoryComps(snapshot, model);
+  const compOf = (protocol: SnapshotProtocol): CategoryComp =>
+    comps.byCategory.get(protocol.category ?? '') ?? {
+      multiple: comps.global,
+      peers: 0,
+      top_peers: [],
+    };
   const index = new Map(snapshot.protocols.map((protocol) => [protocol.slug, protocol]));
   const watchlist = new Set(snapshot.watchlist);
   const chosen = new Map<string, SnapshotProtocol>();
@@ -376,7 +547,7 @@ export function buildBoard(snapshot: Snapshot, model: LaunchModel = MODEL): Boar
     .filter((protocol) => !watchlist.has(protocol.slug) && isLaunchSubject(protocol))
     .sort(
       (a, b) =>
-        candidatePrior(b, snapshot.as_of, model) - candidatePrior(a, snapshot.as_of, model) ||
+        candidatePrior(b, snapshot.as_of, model, compOf(b)) - candidatePrior(a, snapshot.as_of, model, compOf(a)) ||
         b.tvl_usd - a.tvl_usd ||
         sortBySlug(a, b),
     )
@@ -385,17 +556,22 @@ export function buildBoard(snapshot: Snapshot, model: LaunchModel = MODEL): Boar
 
   return [...chosen.values()]
     .map((protocol) => {
-      const score = impliedValue(protocol, snapshot.as_of, model);
+      const comp = compOf(protocol);
+      const score = impliedValue(protocol, snapshot.as_of, model, comp);
       const signal = signalScore(protocol, score, model);
       return {
         protocol,
         score,
         signal,
+        comp,
         segment: watchlist.has(protocol.slug) ? ('watchlist' as const) : ('early' as const),
       };
     })
     .sort((a, b) => b.score.implied - a.score.implied || sortBySlug(a.protocol, b.protocol))
-    .map(({ protocol, score, signal, segment }, position) => ({
+    .map(({ protocol, score, signal, comp, segment }, position) => {
+      const confidence = confidenceOf(protocol, score, comp);
+      const spread = 0.55 - (confidence / 100) * 0.35;
+      return {
       rank: position + 1,
       slug: protocol.slug,
       name: protocol.name,
@@ -413,9 +589,18 @@ export function buildBoard(snapshot: Snapshot, model: LaunchModel = MODEL): Boar
       signal_score: signal,
       conviction: conviction(signal),
       implied_value_usd: score.implied,
+      value_low_usd: Math.max(1_000, Math.round((score.implied * (1 - spread)) / 1_000) * 1_000),
+      value_high_usd: Math.round((score.implied * (1 + spread)) / 1_000) * 1_000,
+      confidence,
+      confidence_label: confidence >= 70 ? 'High' : confidence >= 50 ? 'Medium' : 'Low',
+      rationale: rationaleOf(protocol, score, comp, score.implied),
+      peers: comp.top_peers,
       model: {
         tvl_usd: protocol.tvl_usd,
         category_multiple: round4(score.category),
+        prior_multiple: round4(score.prior),
+        comp_multiple: comp.multiple,
+        comp_peers: comp.peers,
         growth_pct: score.growthPct,
         growth_multiplier: round4(score.growth),
         age_days: score.age,
@@ -423,8 +608,10 @@ export function buildBoard(snapshot: Snapshot, model: LaunchModel = MODEL): Boar
         maturity_multiplier: round4(score.maturity),
         chain_multiplier: round4(score.chains),
       },
+      farm_plan: farmPlan(protocol, score.age),
       farm_steps: farmSteps(protocol, score.age),
-    }));
+      };
+    });
 }
 
 function liveRows(snapshot: Snapshot): LiveRow[] {
@@ -449,11 +636,24 @@ export function buildRadar(snapshot: Snapshot, model: LaunchModel = MODEL): { bo
   const earlyRows = board.filter((row) => !watchlist.has(row.slug));
   const values = board.map((row) => row.implied_value_usd).sort((a, b) => a - b);
   const middle = Math.floor(values.length / 2);
-  const median =
+  const medianImplied =
     values.length % 2 === 0
       ? Math.round((values[middle - 1]! + values[middle]!) / 2)
       : values[middle]!;
   const live = liveRows(snapshot);
+  const comps = categoryComps(snapshot, model);
+  const byCategory = new Map<string, BoardRow[]>();
+  const byChain = new Map<string, { count: number; total: number }>();
+  for (const row of board) {
+    const key = row.category ?? 'Other';
+    byCategory.set(key, [...(byCategory.get(key) ?? []), row]);
+    for (const chain of row.chains) {
+      const entry = byChain.get(chain) ?? { count: 0, total: 0 };
+      entry.count += 1;
+      entry.total += row.implied_value_usd;
+      byChain.set(chain, entry);
+    }
+  }
   return {
     board,
     radar: {
@@ -469,7 +669,22 @@ export function buildRadar(snapshot: Snapshot, model: LaunchModel = MODEL): { bo
       eligible_pool_size: snapshot.protocols.filter(isLaunchSubject).length,
       live_size: live.length,
       top_implied_usd: board[0]?.implied_value_usd ?? 0,
-      median_implied_usd: median,
+      median_implied_usd: medianImplied,
+      total_implied_usd: board.reduce((sum, row) => sum + row.implied_value_usd, 0),
+      prime_count: board.filter((row) => row.conviction === 'Prime').length,
+      global_comp_multiple: comps.global,
+      category_summary: [...byCategory.entries()]
+        .map(([category, rows]) => ({
+          category,
+          count: rows.length,
+          total_implied_usd: rows.reduce((sum, row) => sum + row.implied_value_usd, 0),
+          median_signal: median(rows.map((row) => row.signal_score)),
+        }))
+        .sort((a, b) => b.total_implied_usd - a.total_implied_usd),
+      chain_summary: [...byChain.entries()]
+        .map(([chain, entry]) => ({ chain, count: entry.count, total_implied_usd: entry.total }))
+        .sort((a, b) => b.count - a.count || b.total_implied_usd - a.total_implied_usd)
+        .slice(0, 12),
       rows: board,
       live,
     },

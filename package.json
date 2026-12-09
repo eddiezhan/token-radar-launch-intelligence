@@ -1,6 +1,6 @@
 {
   "name": "token-radar-01",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "description": "A deterministic pre-token launch radar for make.fun's token-radar-01 competition",
